@@ -5,12 +5,17 @@ the display off and the screen locked. It can stay on until you turn it off, or 
 chosen window or app is open.
 
 It also shows what your charger is giving the Mac (for example `30W (20V × 1.5A)`) and warns you
-when a charger is bad for it: too weak, 5V-only, unstable or delivering the wrong voltage.
+when a charger is bad for it: too weak to keep up, unstable or delivering the wrong voltage.
 
 ## Install
 
-Requires macOS 13 or later and Xcode or the Command Line Tools. There's no prebuilt download, so
-you build it yourself:
+Requires macOS 13 or later. With [Homebrew](https://brew.sh), on Apple Silicon:
+
+```sh
+brew install --cask zxmc1100/tap/keepawake
+```
+
+Or build it yourself, with Xcode or the Command Line Tools:
 
 ```sh
 git clone https://github.com/zxmc1100/keepawake.git
@@ -31,18 +36,20 @@ The first charger warning asks permission to show notifications.
 | **Until *App* Quits** | Same, for the whole app. Ends as soon as it quits. |
 | **Reconnect Wi-Fi Automatically** | If you go offline, gets macOS to search for and join known networks. |
 | **Launch at Login** | On by default, because Wi-Fi reconnect only works while the app runs. |
-| **Charger** (only when plugged in) | What the charger offers (e.g. `30W (20V × 1.5A) max`), what it's delivering now and how that splits between running the Mac and charging the battery, and every voltage it supports. Info only. |
-| **⚠︎ / ⛔︎ charger warnings** | Shown at the top of the menu, with a tip, only when something is wrong. Each one also sends a notification once. |
+| **Charger** | Info only. `Charger: 30W max (20V × 1.5A)` is the most it can give; `Getting 28.1W: Mac 8.8W, battery charging 19.3W` is what it gives now and where that goes. Unplugged: `On battery: Mac using 8.2W`. |
+| **⚠︎ / ⛔︎ charger warnings** | One short line at the top of the menu, only when something is wrong. Each also sends one notification. |
 
-The icon is a dimmed `bolt` when off, `bolt.fill` when on, and a warning triangle when something failed
-or a charger is bad for the Mac. If it shows, open the menu to read why.
+The icon is a dimmed `bolt` when off, `bolt.fill` when on, and a warning triangle when something failed. If
+it shows, open the menu to read why. Charger warnings never change the icon.
 
 ### Charger warnings
 
 | | When |
 |---|---|
 | ⛔︎ | Input voltage more than 10% above what the charger agreed to · the charger connects 3 times in a minute · battery at 45°C or more |
-| ⚠︎ | 5V-only charger · under 30W · battery draining while power flows in · voltage sagging more than 15% under load · the Mac running hot while charging · battery at 40°C or more |
+| ⚠︎ | Battery draining while plugged in (charger too weak) · voltage sagging more than 15% under load · the Mac running hot while charging · battery at 40°C or more |
+
+A low-wattage charger alone isn't a warning: it's fine as long as the battery still charges.
 
 A warning must last 4 s before it shows, so the steps a charger goes through while negotiating don't
 trigger one. Nothing wrong means nothing shown.
@@ -104,7 +111,6 @@ battery (`pmset -g custom` shows `lowpowermode`). A bag has no airflow, so a bus
   accepts Wi-Fi won't trigger a search.
 - Disconnecting by hand from the Wi-Fi menu can stop macOS rejoining that network until you pick it
   again.
-- Charger warnings use general limits (30W minimum), not your Mac model's own charger rating.
 - macOS 27 no longer publishes the battery temperature, so there the heat warning relies on the
   system's thermal state. The 40°C and 45°C checks only work on versions that publish it.
 - Right after plugging in, macOS can wait about a minute before it starts using the charger; the
@@ -129,6 +135,8 @@ Use the full path: in zsh, plain `log` is a shell builtin.
 ```
 
 ## Uninstall
+
+If you installed it with Homebrew, `brew uninstall --cask keepawake` also removes the helper. Otherwise:
 
 ```sh
 pkill -x KeepAwake
