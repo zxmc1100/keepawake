@@ -178,14 +178,14 @@ rm -rf /Applications/KeepAwake.app
 Developed and tested on one Apple Silicon Mac running macOS 27, so other setups are untested.
 
 - **Tested live:** menu, staying awake on battery with the lid closed, macOS locking by itself with
-  Keep Awake on, muting and freezing with the lid closed, ending when a tied window closes, joining an
+  Keep Awake on, muting with the lid closed, ending when a tied window closes, joining an
   iPhone hotspot with no clicks while unlocked, and that hotspot staying connected once locked. Known Wi-Fi rejoined after real signal
   loss, and the log shows the app's scan triggering macOS auto-join at least once. Charger readings
   with an 18W third-party charger and a Ugreen 30W charger, matching the voltages printed on it.
 - **Tested automatically:** sleep is restored after a normal exit, `SIGKILL`, `SIGTERM` and an early
   disconnect, and a frozen process resumes on request and after `SIGKILL` (`test_guard.sh`).
   The charger rules run against real readings from those two chargers in `--selfcheck`.
-- **Not tested:** the iPhone hotspot starting with the lid closed before the lock, and sleeping when a tie
+- **Not tested:** freezing real apps with a real lid close, the iPhone hotspot starting with the lid closed before the lock, and sleeping when a tie
   ends with the lid closed. Charger warnings for overvoltage, sagging and flapping are only tested
   with recorded readings, not with a faulty charger.
 
