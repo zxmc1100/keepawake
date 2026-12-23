@@ -897,8 +897,7 @@ func selfCheck() {
     window?.alphaValue = 0
     window?.orderFrontRegardless()
     let id = CGWindowID(window!.windowNumber)
-    // Usually on screen within 0.2 s, but not always.
-    for _ in 0..<20 where frontWindow(of: getpid()) != id { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
     precondition(windowExists(id), "open window is found")
     precondition(frontWindow(of: getpid()) == id, "front window of an app is found")
     window?.close()
