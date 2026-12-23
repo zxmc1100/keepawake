@@ -1,8 +1,8 @@
 # KeepAwake
 
 Menu bar app (no Dock icon) that keeps a Mac **running with the lid closed**, on battery, with
-the display off and the screen locked. It can stay on until you turn it off, or only while a
-chosen window or app is open.
+the display off and the screen locked. It can stay on until you turn it off, for a set time, or only
+while a chosen window or app is open.
 
 It also shows what your charger is giving the Mac (for example `30W (20V × 1.5A)`) and warns you
 when a charger is bad for it: too weak to keep up, unstable or delivering the wrong voltage.
@@ -31,9 +31,13 @@ The first charger warning asks permission to show notifications.
 
 | Item | What it does |
 |---|---|
-| **Keep Awake** | On until you turn it off. |
+| **Keep Awake** | On for the time chosen below. While on, the top line shows the time left. |
+| **How Long to Stay On** | 30 minutes, 1, 2, 4 or 8 hours, or until you turn it off (the default). Picking one turns Keep Awake on, or restarts the time, and is remembered. |
 | **Until This *App* Window Closes** | Ties to the window you were just using. Click into your Claude terminal window, open the menu, pick this, close the lid. Ends within about 15 s of the window closing. |
 | **Until *App* Quits** | Same, for the whole app. Ends as soon as it quits. |
+| **Turn Off When Battery Is Below…** | 10% to 50%, on battery only. Off by default. Sends a notification when it turns Keep Awake off. |
+| **Mute Sound With the Lid Closed** | Restored when you open the lid. Off by default. |
+| **Freeze Other Apps With the Lid Closed** | Pauses the apps in the Dock to save battery, until you open the lid. Off by default. The app you were just using, or the one you tied to, keeps running, and so does everything ticked under **Keep Running** (at first Finder, common terminals, VS Code and Claude). |
 | **Reconnect Wi-Fi Automatically** | If you go offline, gets macOS to search for and join known networks. |
 | **Launch at Login** | On by default, because Wi-Fi reconnect only works while the app runs. |
 | **Charger** | Info only. `Charger: 30W max (20V × 1.5A)` is the most it can give; `Getting 28.1W: Mac 8.8W, battery charging 19.3W` is what it gives now and where that goes. Unplugged: `On battery: Mac using 8.2W`. |
@@ -63,6 +67,7 @@ Nothing polls while idle: measured 0.0% CPU and 0 idle wakeups over 30 s. Wi-Fi 
 are system events. The only timers are:
 
 - **Window tie:** one 10 s check costing about 0.15 ms, only while tied to a window.
+- **Time limit:** one timer that fires once, only while a time is set.
 - **Wi-Fi retry:** a scan at 15 s, 30 s, 1 min and so on up to every 5 min, only while offline.
 - **Charger:** no timer. It reads the battery registry when macOS reports a power change or publishes
   its own battery update (about once a minute), plus one re-check 5 s later while a warning is being
@@ -80,6 +85,10 @@ battery (`pmset -g custom` shows `lowpowermode`). A bag has no airflow, so a bus
   Unix socket open, and restores it when the socket closes. The kernel closes the socket however the
   app ends, even on a crash, so sleep can't stay disabled. A second job clears it at boot in case of
   a power cut. The socket is private to your user.
+- **Lid closed:** macOS reports the lid closing, nothing polls. Mute and freeze only apply while Keep
+  Awake is on and no external display is connected.
+- **Freeze:** apps and their helper processes are paused with `SIGSTOP`. A small shell resumes them once
+  KeepAwake lets go or ends for any reason, even a crash, so apps can't stay frozen.
 - **Wi-Fi:** macOS keeps network passwords to itself and refuses joins without them (`-3900`), so
   macOS has to do the joining. KeepAwake triggers a scan, which makes it auto-join known networks in
   your priority order, and also requests auto-join directly.
@@ -107,6 +116,10 @@ battery (`pmset -g custom` shows `lowpowermode`). A bag has no airflow, so a bus
 
 - Window names aren't shown: reading them needs the Screen Recording or Accessibility permission.
   Ties use the window you were just using instead, so focus it before opening the menu.
+- A frozen app does nothing at all: downloads, calls, syncing and music in it stop, and servers may
+  drop its connections. Tick it under **Keep Running** if it has work to do. Menu bar and background
+  apps are never frozen.
+- Some outputs, such as certain HDMI devices, have no mute, so sound there keeps playing.
 - "Online" means a network link exists, not that the internet works. A dead router that still
   accepts Wi-Fi won't trigger a search.
 - Disconnecting by hand from the Wi-Fi menu can stop macOS rejoining that network until you pick it
@@ -125,6 +138,8 @@ The checks in `install.sh` can't close real windows or lids, so run this after c
 2. Close the lid for over 10 minutes and reopen. With a 5-minute display timer and a 5-minute password
    delay, the Mac asks for your password or Touch ID.
 3. Close that Terminal window. Within about 15 s the icon empties and `SleepDisabled` shows `0`.
+4. Turn on Keep Awake, mute and freeze, play music in an app that isn't the one in front, and close the
+   lid. The sound stops, and it comes back when you open the lid.
 
 ## Check logs
 
@@ -155,7 +170,8 @@ rm -rf /Applications/KeepAwake.app
   Mac awake for as long as it stays connected.
 - Closing the lid with Keep Awake on doesn't lock the screen right away, so anyone who opens the lid
   soon after can get in. See the Lock note above.
-- It uses one private Apple API, CoreWiFi auto-join. If a macOS update breaks it, the scan still runs.
+- It uses two private Apple APIs. If a macOS update removes CoreWiFi auto-join, the scan still runs. If
+  it removes the lookup of an app's helper processes, only the app itself is frozen.
 
 ## Status
 
@@ -167,9 +183,9 @@ Developed and tested on one Apple Silicon Mac running macOS 27, so other setups 
   loss, and the log shows the app's scan triggering macOS auto-join at least once. Charger readings
   with an 18W third-party charger and a Ugreen 30W charger, matching the voltages printed on it.
 - **Tested automatically:** sleep is restored after a normal exit, `SIGKILL`, `SIGTERM` and an early
-  disconnect (`test_guard.sh`). The charger rules run against real readings from those two chargers
+  disconnect, and a frozen process resumes on request and after `SIGKILL` (`test_guard.sh`). The charger rules run against real readings from those two chargers
   in `--selfcheck`.
-- **Not tested:** the iPhone hotspot starting with the lid closed before the lock, and sleeping when a
+- **Not tested:** muting and freezing real apps with a real lid close, the iPhone hotspot starting with the lid closed before the lock, and sleeping when a
   tie ends with the lid closed. Charger warnings for overvoltage, sagging and flapping are only tested
   with recorded readings, not with a faulty charger.
 

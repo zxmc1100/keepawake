@@ -83,4 +83,20 @@ echo "ok: restored after SIGTERM"
 # The socket must be private to this user.
 [[ "$(stat -f %Lp "$SOCK")" == 600 ]] || fail "socket mode $(stat -f %Lp "$SOCK"), expected 600"
 echo "ok: socket mode 600"
+# Freeze Other Apps: frozen processes resume on request, and also when the app is SIGKILLed.
+/bin/sleep 60 & VICTIM=$!
+frozen_is() { for _ in {1..50}; do [[ "$(ps -o stat= -p $VICTIM)" == T* ]] && now=1 || now=0; [[ $now == $1 ]] && return 0; /bin/sleep 0.1; done; return 1; }
+for how in thaw SIGKILL; do
+  FIFO3=$WORK/in-$how; mkfifo "$FIFO3"
+  "$BIN" --freeze $VICTIM < "$FIFO3" > /dev/null &
+  FREEZER=$!
+  exec 4> "$FIFO3"
+  frozen_is 1 || fail "process not frozen ($how)"
+  if [[ $how == thaw ]]; then echo >&4; else kill -9 $FREEZER; fi
+  frozen_is 0 || fail "process still frozen after $how"
+  exec 4>&-
+  wait $FREEZER 2>/dev/null
+  echo "ok: frozen process resumed after $how"
+done
+kill $VICTIM
 echo "guard test ok"

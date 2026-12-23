@@ -2,6 +2,7 @@
 // and shows what the charger delivers. macOS itself does the locking. Everything is event-driven;
 // see README.md.
 import AppKit
+import CoreAudio
 import CoreWLAN
 import IOKit
 import IOKit.ps
@@ -162,6 +163,82 @@ enum Tie {
     }
 }
 
+// MARK: Lid
+
+func lidIsClosed() -> Bool {
+    let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    defer { IOObjectRelease(root) }
+    return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
+}
+
+// A closed lid with an external display is a desk setup: the Mac is in use.
+func hasExternalDisplay() -> Bool {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var count: UInt32 = 0
+    CGGetOnlineDisplayList(16, &ids, &count)
+    return ids.prefix(Int(count)).contains { CGDisplayIsBuiltin($0) == 0 }
+}
+
+func defaultOutputDevice() -> AudioDeviceID? {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var device = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
+    return status == noErr && device != 0 ? device : nil
+}
+
+// False if nothing changed: already in that state, or the device has no mute (some HDMI outputs).
+func setMute(_ device: AudioDeviceID, _ mute: Bool) -> Bool {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    var value = UInt32(0)
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr, (value != 0) != mute else { return false }
+    value = mute ? 1 : 0
+    return AudioObjectSetPropertyData(device, &address, 0, nil, size, &value) == noErr
+}
+
+// The apps' own processes plus their helpers. Safari's pages, for example, are not its child
+// processes, so this asks macOS which app each process works for (private call, skipped if removed).
+func processes(of apps: Set<pid_t>) -> [pid_t] {
+    typealias Responsible = @convention(c) (pid_t) -> pid_t
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return Array(apps) }
+    let responsible = unsafeBitCast(symbol, to: Responsible.self)
+    var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 100)
+    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    return pids.prefix(max(0, Int(count))).filter { $0 > 1 && $0 != getpid() && (apps.contains($0) || apps.contains(responsible($0))) }
+}
+
+// Pauses processes. A small shell resumes them once its input closes, which the kernel does
+// however this app ends, so a crash can't leave apps frozen.
+final class Freezer {
+    private let input = Pipe(), output = Pipe()
+
+    init?(_ pids: [pid_t]) {
+        guard !pids.isEmpty else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "trap '' HUP INT TERM; /bin/cat >/dev/null; kill -CONT \"$@\" 2>/dev/null", "sh"] + pids.map(String.init)
+        process.standardInput = input
+        process.standardOutput = output
+        do { try process.run() } catch {
+            log.error("freeze: \(error, privacy: .public)")
+            return nil
+        }
+        for pid in pids { kill(pid, SIGSTOP) }
+    }
+
+    // Returns once everything runs again, so a late resume can't undo the next freeze.
+    func thaw() {
+        try? input.fileHandleForWriting.close()
+        _ = output.fileHandleForReading.readDataToEndOfFile()
+    }
+}
+
+func timeLeft(_ seconds: TimeInterval) -> String {
+    let minutes = Int((max(0, seconds) / 60).rounded(.up))
+    return String(format: "%d:%02d", minutes / 60, minutes % 60)
+}
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let defaults = UserDefaults.standard
@@ -170,7 +247,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var guardSource: DispatchSourceRead?
     private var awakeSince: Date?
     private var tie: Tie?
-    private var tieTimer: Timer?
+    private var endsAt: Date?
+    private var endTimer: Timer? // window check or time limit
     private var problem: String? { didSet { updateIcon() } }
 
     private var pathMonitor: NWPathMonitor?
@@ -186,13 +264,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var chargerRecheck: DispatchWorkItem?
     private var batteryWatch: io_object_t = 0
 
+    private var lidWatch: io_object_t = 0
+    private var mutedDevices: Set<AudioDeviceID> = []
+    private var freezer: Freezer?
+
     private var wifiEnabled: Bool { defaults.bool(forKey: "reconnectWiFi") }
+    private var stayOnMinutes: Int { defaults.integer(forKey: "stayOnMinutes") } // 0: until turned off
+    private var batteryFloor: Int { defaults.integer(forKey: "batteryFloor") } // 0: never
+    private var muteEnabled: Bool { defaults.bool(forKey: "muteLidClosed") }
+    private var freezeEnabled: Bool { defaults.bool(forKey: "freezeLidClosed") }
+    private var keptApps: [String] { defaults.stringArray(forKey: "keepRunning") ?? [] }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
         if others.contains(where: { $0 != .current }) { NSApp.terminate(nil); return }
 
-        defaults.register(defaults: ["reconnectWiFi": true])
+        defaults.register(defaults: [
+            "reconnectWiFi": true,
+            // Freezing a terminal or Claude would stop the very job the Mac is kept awake for.
+            "keepRunning": ["com.apple.finder", "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
+                            "dev.warp.Warp-Stable", "com.microsoft.VSCode", "com.anthropic.claudefordesktop"],
+        ])
         // Wi-Fi reconnect only works while the app runs, so start at login by default.
         if !defaults.bool(forKey: "loginItemOffered") {
             defaults.set(true, forKey: "loginItemOffered")
@@ -207,6 +299,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         updateIcon()
         watchCharger()
+        watchLid()
 
         if wifiEnabled {
             startWiFiMonitor()
@@ -214,6 +307,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
+
+    func applicationWillTerminate(_ note: Notification) { lidOpened() }
 
     private func updateIcon() {
         let symbol = problem != nil ? "exclamationmark.triangle" : (awakeSince != nil ? "bolt.fill" : "bolt")
@@ -229,12 +324,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        func add(_ title: String, _ action: Selector? = nil, on: Bool = false, key: String = "") {
+        func add(_ title: String, _ action: Selector? = nil, on: Bool = false, key: String = "", value: Any? = nil, to menu: NSMenu = menu) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             item.target = self
             item.state = on ? .on : .off
             item.isEnabled = action != nil
+            item.representedObject = value
             menu.addItem(item)
+        }
+        func submenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            item.submenu = submenu
+            menu.addItem(item)
+            return submenu
         }
 
         chargerChanged() // fresh reading for the charger lines below
@@ -242,9 +345,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for issue in chargerAlerts.active { add((issue.danger ? "⛔︎ " : "⚠︎ ") + issue.title) }
         if let awakeSince {
             let time = awakeSince.formatted(date: .omitted, time: .shortened)
-            add("Awake since \(time)" + (tie.map { ", \($0.summary)" } ?? ""))
+            add("Awake since \(time)" + (tie.map { ", \($0.summary)" } ?? "")
+                + (endsAt.map { ", \(timeLeft($0.timeIntervalSinceNow)) left" } ?? ""))
         }
         add("Keep Awake", #selector(toggleAwake), on: awakeSince != nil)
+        let durations = submenu("How Long to Stay On")
+        for (title, minutes) in [("30 Minutes", 30), ("1 Hour", 60), ("2 Hours", 120), ("4 Hours", 240), ("8 Hours", 480), ("Until I Turn It Off", 0)] {
+            add(title, #selector(pickDuration), on: stayOnMinutes == minutes, value: minutes, to: durations)
+        }
 
         // The status menu doesn't activate this app, so "frontmost" is still what the user was just using.
         let front = NSWorkspace.shared.frontmostApplication
@@ -256,6 +364,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             add("Until This \(name) Window Closes", window != nil ? #selector(tieToWindow) : nil, on: isTiedToWindow)
             add("Until \(name) Quits", #selector(tieToApp), on: isTiedToApp)
+        }
+
+        menu.addItem(.separator())
+        let floors = submenu("Turn Off When Battery Is Below" + (batteryFloor > 0 ? " \(batteryFloor)%" : "…"))
+        for floor in [0, 10, 20, 30, 40, 50] {
+            add(floor == 0 ? "Never" : "\(floor)%", #selector(pickBatteryFloor), on: batteryFloor == floor, value: floor, to: floors)
+        }
+        add("Mute Sound With the Lid Closed", #selector(toggleMute), on: muteEnabled)
+        add("Freeze Other Apps With the Lid Closed", #selector(toggleFreeze), on: freezeEnabled)
+        if freezeEnabled {
+            let kept = submenu("Keep Running")
+            for app in dockApps() {
+                guard let id = app.bundleIdentifier, let name = app.localizedName else { continue }
+                add(name, #selector(toggleKept), on: keptApps.contains(id), value: id, to: kept)
+            }
         }
 
         if charger.connected {
@@ -291,7 +414,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Keep awake
 
     @objc private func toggleAwake() {
-        if guardFD >= 0 { disarm() } else { arm(tie: nil) }
+        if guardFD >= 0 { disarm() } else { arm(minutes: stayOnMinutes) }
+    }
+
+    // Also turns Keep Awake on, or restarts the time if it's already on.
+    @objc private func pickDuration(_ item: NSMenuItem) {
+        defaults.set(item.representedObject as? Int ?? 0, forKey: "stayOnMinutes")
+        arm(minutes: stayOnMinutes)
     }
 
     @objc private func tieToWindow() {
@@ -305,12 +434,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         arm(tie: .app(front.processIdentifier, name))
     }
 
-    private func arm(tie newTie: Tie?) {
+    private func arm(tie newTie: Tie? = nil, minutes: Int = 0) {
         problem = nil
-        setTie(newTie)
+        setEnd(tie: newTie, minutes: minutes)
         if guardFD >= 0 { return }
         guard installHelperIfNeeded() else {
-            setTie(nil)
+            setEnd()
             problem = "KeepAwake helper not installed"
             return
         }
@@ -327,7 +456,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard connected == 0 else {
             log.error("guard connect failed: \(errno, privacy: .public)")
             close(fd)
-            setTie(nil)
+            setEnd()
             problem = "Could not reach KeepAwake helper"
             return
         }
@@ -341,6 +470,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.awakeSince = Date()
                 self.updateIcon()
                 log.notice("keep awake on")
+                self.chargerChanged() // the battery may already be below the limit
             } else {
                 self.disarm()
                 self.problem = "Keep Awake stopped: helper exited"
@@ -358,22 +488,28 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guardFD = -1
         awakeSince = nil
         problem = nil
-        setTie(nil)
+        setEnd()
         updateIcon()
         log.notice("keep awake off")
     }
 
-    private func setTie(_ newTie: Tie?) {
+    private func setEnd(tie newTie: Tie? = nil, minutes: Int = 0) {
         tie = newTie
-        tieTimer?.invalidate()
-        tieTimer = nil
+        endsAt = minutes > 0 ? Date(timeIntervalSinceNow: Double(minutes) * 60) : nil
+        endTimer?.invalidate()
+        endTimer = nil
         // shortcut: 10 s poll because window-closed events need the Accessibility permission; AXObserver is the upgrade if this delay ever matters.
         if case .window(let id, _, _) = newTie {
             let timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
                 if !windowExists(id) { self?.tieEnded() }
             }
             timer.tolerance = 5
-            tieTimer = timer
+            endTimer = timer
+        } else if let endsAt {
+            endTimer = Timer.scheduledTimer(withTimeInterval: endsAt.timeIntervalSinceNow, repeats: false) { [weak self] _ in
+                log.notice("time is up, ending keep awake")
+                self?.disarm()
+            }
         }
     }
 
@@ -385,6 +521,49 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func appTerminated(_ note: Notification) {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         if let tie, app?.processIdentifier == tie.pid { tieEnded() }
+    }
+
+    // MARK: Lid closed
+
+    private func watchLid() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let port = IONotificationPortCreate(kIOMainPortDefault)
+        IONotificationPortSetDispatchQueue(port, .main)
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        IOServiceAddInterestNotification(port, root, kIOGeneralInterest, { context, _, _, _ in
+            Unmanaged<App>.fromOpaque(context!).takeUnretainedValue().lidChanged()
+        }, context, &lidWatch)
+        IOObjectRelease(root)
+        // Docking or undocking with the lid closed.
+        NotificationCenter.default.addObserver(self, selector: #selector(lidChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // Headphones disconnecting must not send the sound to the speakers.
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) { [weak self] _, _ in self?.lidChanged() }
+    }
+
+    // Once applied, both last until the lid opens, even if Keep Awake ends first: the Mac is going to sleep then.
+    @objc private func lidChanged() {
+        guard lidIsClosed(), !hasExternalDisplay() else { return lidOpened() }
+        guard awakeSince != nil else { return }
+        if muteEnabled, let device = defaultOutputDevice(), setMute(device, true) { mutedDevices.insert(device) }
+        if freezeEnabled, freezer == nil {
+            let inUse = tie?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let apps = dockApps().filter { $0.processIdentifier != inUse && !keptApps.contains($0.bundleIdentifier ?? "") }
+            freezer = Freezer(processes(of: Set(apps.map(\.processIdentifier))))
+            log.notice("lid closed, froze \(apps.count, privacy: .public) apps")
+        }
+    }
+
+    private func lidOpened() {
+        for device in mutedDevices { _ = setMute(device, false) }
+        mutedDevices = []
+        freezer?.thaw()
+        freezer = nil
+    }
+
+    // Menu bar and background apps (VPNs, sync) are never frozen.
+    private func dockApps() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier > 0 && $0 != .current }
     }
 
     // MARK: Wi-Fi
@@ -458,6 +637,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Settings
 
+    @objc private func pickBatteryFloor(_ item: NSMenuItem) {
+        defaults.set(item.representedObject as? Int ?? 0, forKey: "batteryFloor")
+        chargerChanged()
+    }
+
+    @objc private func toggleMute() { defaults.set(!muteEnabled, forKey: "muteLidClosed") }
+
+    @objc private func toggleFreeze() { defaults.set(!freezeEnabled, forKey: "freezeLidClosed") }
+
+    @objc private func toggleKept(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        defaults.set(keptApps.contains(id) ? keptApps.filter { $0 != id } : keptApps + [id], forKey: "keepRunning")
+    }
+
     @objc private func toggleWiFi() {
         defaults.set(!wifiEnabled, forKey: "reconnectWiFi")
         if wifiEnabled { startWiFiMonitor() } else { stopWiFiMonitor() }
@@ -498,6 +691,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for issue in chargerAlerts.update(&reading) { notify(issue) }
         charger = reading
         updateIcon()
+        if awakeSince != nil, reading.isBelow(batteryFloor) {
+            notify(ChargerIssue(id: "floor", danger: false, title: "Keep Awake turned off", tip: "Battery is below \(batteryFloor)%."))
+            disarm()
+        }
         // A warning is only confirmed once it has lasted 4 s, so look once more when one is waiting.
         chargerRecheck?.cancel()
         guard chargerAlerts.pending else { return }
@@ -526,6 +723,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // Units: volts, amps, watts, °C.
 struct ChargerReading {
     var connected = false
+    var percent: Double?
     var watts: Double?
     var volts: Double?
     var amps: Double?
@@ -537,6 +735,7 @@ struct ChargerReading {
     var thermal: ProcessInfo.ThermalState = .nominal
     var updated: Date? // when macOS last refreshed the telemetry
 
+    func isBelow(_ floor: Int) -> Bool { !connected && percent.map { $0 < Double(floor) } ?? false }
     var battWatts: Double { battVolts * battAmps }
     var inWatts: Double? {
         guard let v = inVolts, let a = inAmps, v > 0, a > 0 else { return nil }
@@ -563,6 +762,8 @@ struct ChargerReading {
         func number(_ d: [String: Any]?, _ key: String) -> Double? { (d?[key] as? NSNumber).map { Double($0.int64Value) } }
         self.thermal = thermal
         connected = battery["ExternalConnected"] as? Bool ?? false
+        // Already a percentage on Apple Silicon, mAh on Intel.
+        if let now = number(battery, "CurrentCapacity"), let max = number(battery, "MaxCapacity"), max > 0 { percent = now / max * 100 }
         battVolts = (number(battery, "Voltage") ?? 0) / 1000
         battAmps = (number(battery, "Amperage") ?? 0) / 1000
         updated = number(battery, "UpdateTime").map { Date(timeIntervalSince1970: $0) }
@@ -678,6 +879,8 @@ func selfCheck() {
     precondition(isBluetoothOffReport("\"controller_state\" : \"attrib_off\""), "Bluetooth off")
     precondition(!isBluetoothOffReport("\"controller_state\" : \"attrib_on\""), "Bluetooth on")
 
+    precondition(timeLeft(7200) == "2:00" && timeLeft(7141) == "2:00" && timeLeft(7140) == "1:59" && timeLeft(-1) == "0:00", "time left")
+
     let plists = daemonPlists(uid: 501)
     precondition(plists.map(\.label) == [guardLabel, resetLabel], "daemon labels")
     let parsed = try! PropertyListSerialization.propertyList(from: plists[0].data, format: nil) as! [String: Any]
@@ -694,7 +897,8 @@ func selfCheck() {
     window?.alphaValue = 0
     window?.orderFrontRegardless()
     let id = CGWindowID(window!.windowNumber)
-    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+    // Usually on screen within 0.2 s, but not always.
+    for _ in 0..<20 where frontWindow(of: getpid()) != id { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1)) }
     precondition(windowExists(id), "open window is found")
     precondition(frontWindow(of: getpid()) == id, "front window of an app is found")
     window?.close()
@@ -737,6 +941,13 @@ func chargerCheck() {
     precondition(reading(battery(amps: 1000, adapter: ugreen30), thermal: .serious).issues.map(\.id) == ["hot"], "hot")
     precondition(reading(battery(amps: -800, adapter: ["FamilyCode": 0], connected: false)).issues.isEmpty, "on battery: no charger rules")
 
+    func level(_ now: Int, of max: Int, connected: Bool = false) -> ChargerReading {
+        reading(["ExternalConnected": connected, "CurrentCapacity": now, "MaxCapacity": max])
+    }
+    precondition(level(19, of: 100).isBelow(20) && level(900, of: 5000).isBelow(20), "battery below the limit, in % or mAh")
+    precondition(!level(20, of: 100).isBelow(20) && !level(1, of: 100).isBelow(0), "at the limit, or no limit")
+    precondition(!level(5, of: 100, connected: true).isBelow(20) && !reading([:]).isBelow(20), "plugged in, or no battery")
+
     // A warning is confirmed after 4 s and notified once.
     var alerts = ChargerAlerts()
     let t0 = Date(timeIntervalSince1970: 1000)
@@ -777,6 +988,12 @@ case "--selfcheck":
     selfCheck()
 case "--guard-plist": // for test_guard.sh
     FileHandle.standardOutput.write(daemonPlists(uid: Int(getuid()))[0].data)
+case "--freeze": // for test_guard.sh: freezes one process until this one ends
+    let freezer = Freezer([pid_t(CommandLine.arguments[2])!])
+    print("frozen")
+    fflush(stdout)
+    if readLine() != nil { freezer?.thaw() }
+    withExtendedLifetime(freezer) { _ = readLine() }
 default:
     let delegate = App()
     NSApplication.shared.delegate = delegate
